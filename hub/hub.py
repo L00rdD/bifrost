@@ -65,9 +65,11 @@ the screen goes up (turned back on before that, the screen stays).
 It focuses as it wakes, before the screen is down: once the screen had the time to come down,
 the hub has it focus again (focus = the broadcast action that does it).
 
-Its health is checked every minute (memory, the vital process that drives the light): see
-checkup. A restart (nightly at reboot_at, or once the vital process was killed) happens only
-while nobody watches, and puts it back to sleep if it was off.
+Its health is checked every minute while it is on (memory, the vital process that drives the
+light): see checkup. A restart (nightly at reboot_at, or once the vital process was killed)
+happens only while nobody watches, on the launcher or the screensaver. Asleep, the hub leaves
+it alone but for a look every minute: woken up every 5 s all night, it is the suspect when it
+hangs as it turns on, no light and no network, until unplugged.
 
 The screen comes from the scrcpy server, pushed to the projector and started only while someone
 watches: it sends H.264, ffmpeg turns it into JPEGs that any browser shows, iPhone included, with
@@ -154,6 +156,8 @@ PROJECTORS = CONFIG.get("projector", [])
 PROJECTOR_BY_ID = {p["id"]: p for p in PROJECTORS}
 ADB = os.environ.get("ADB", "adb")
 PROJECTOR_POLL = 5  # s between two looks at the projector
+ASLEEP_POLL = 60    # s between two looks once it sleeps: each one wakes its Wi-Fi, and woken every 5 s
+                    # all night long, it is the suspect when it hangs as it turns on, no light until unplugged
 WAKE_FOR = 180      # s an ON or OFF keeps trying: in deep sleep the projector's Wi-Fi answers adb only now and then
 WAKE_RETRY = 2      # s between two tries
 CLOSE_AFTER = 300   # s off before the screen goes up: a change of mind does not roll it up and down
@@ -691,8 +695,16 @@ def watch(pid: str) -> None:
         except OSError as e:
             projector_seen(pid, None, None, str(e))
             reconnect(projector)
-        pokes[pid].wait(PROJECTOR_POLL)
+        pokes[pid].wait(_next_look(pid))
         pokes[pid].clear()
+
+
+def _next_look(pid: str) -> int:
+    """Seconds to the next look: often only while the last one found it on. Asleep, or out of reach
+    (asleep too, or unplugged), rarely: an order wakes the watch anyway."""
+    with lock:
+        on = state["projectors"][pid]["on"]
+    return PROJECTOR_POLL if on else ASLEEP_POLL
 
 
 def checkup(pid: str, when: datetime) -> None:
@@ -704,13 +716,14 @@ def checkup(pid: str, when: datetime) -> None:
       - the vital process killed since the last checkup: the same, and a restart as soon as nobody
         watches (off, the launcher or the screensaver in front);
       - from reboot_at and for NIGHT_WINDOW, once a day: a restart, nobody watching.
+    Asleep, it is left alone: no adb, no restart (woken up all night, the suspect when it hangs as it turns on).
     No two restarts for health within RESTART_GAP s, whatever happens."""
     cfg = PROJECTOR_BY_ID[pid]
     with lock:
         p = state["projectors"][pid]
-        if p["restarting"] or p["on"] is None:  # unreachable: the watch deals with it
+        if p["restarting"] or not p["on"]:  # unreachable: the watch deals with it; asleep: let it sleep
             return
-        idle = not p["on"] or p["app"] in (HOME, SCREENSAVER)
+        idle = p["app"] in (HOME, SCREENSAVER)
     vital = cfg.get("vital")
     memory, uptime, pids = _health(pid, cfg, vital)
     with lock:

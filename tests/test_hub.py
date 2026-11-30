@@ -863,13 +863,24 @@ class HealthTest(unittest.TestCase):
         self.check()
         self.assertEqual(self.adb.actions(), ["reboot"])  # on the launcher: nobody watches
 
-    def test_a_restart_back_to_sleep_when_it_was_off(self):
+    def test_asleep_is_left_alone_even_at_night(self):
         with hub.lock:
             hub.state["projectors"]["projector"].update(on=False, known=False, app=None)
         self.check()
-        self.adb.vital = "4382"
-        self.check()
+        self.check(self.NIGHT)
+        self.assertEqual(self.adb.calls, [])
+
+    def test_an_asked_restart_back_to_sleep_when_it_was_off(self):
+        with hub.lock:
+            hub.state["projectors"]["projector"].update(on=False, known=False, app=None)
+        hub.reboot("projector", "asked")
         self.assertEqual(self.adb.actions(), ["reboot", "shell input keyevent KEYCODE_SLEEP"])
+
+    def test_looks_rarely_once_asleep(self):
+        for on, delay in ((True, hub.PROJECTOR_POLL), (False, hub.ASLEEP_POLL), (None, hub.ASLEEP_POLL)):
+            with hub.lock:
+                hub.state["projectors"]["projector"]["on"] = on
+            self.assertEqual(hub._next_look("projector"), delay)
 
     def test_no_second_restart_within_the_gap(self):
         self.check()
