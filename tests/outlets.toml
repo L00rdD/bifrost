@@ -31,7 +31,7 @@ vital = "com.jmgo.hippo"
 focus = "com.jmgo.tof.autofocus"
 reboot_at = "04:30"
 keep = ["com.jmgo.", "com.android."]
-apps = { Netflix = "com.netflix.ninja", YouTube = "com.google.android.youtube.tv" }
+apps = { Netflix = "com.netflix.ninja", "Disney+" = "com.disney.disneyplus", YouTube = "com.google.android.youtube.tv" }
 
 [[presence]]
 id = "desk"

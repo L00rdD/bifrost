@@ -22,6 +22,14 @@ if not (root / "outlets.toml").exists():
     sys.exit("outlets.toml missing: copy outlets.toml.example and put the RF codes in it")
 config = json.loads(string.Template((root / "homebridge/config.template.json").read_text()).substitute(env))
 devices = tomllib.loads((root / "outlets.toml").read_text())
+
+
+def homekit_name(name):
+    """HomeKit wants a name that starts and ends with a letter or a digit: Homebridge warns that
+    "Disney+" may leave the accessory unresponsive in the Home app."""
+    return name.replace("+", " Plus").strip(" -_.'+&!?")
+
+
 mqtt = {"accessory": "mqttthing", "url": "mqtt://127.0.0.1:1883", "username": env["MQTT_USER"], "password": env["MQTT_PASS"]}
 for outlet in devices.get("outlet", []):
     config["accessories"].append({
@@ -70,7 +78,7 @@ for projector in devices.get("projector", []):
                    "getActiveInput": f"{base}/app", "setRemoteKey": f"{base}/key"},
         # first the launcher, whichever it is: the hub sends HOME and reports "home" when it is in front
         "inputs": [{"name": projector.get("home", "Home"), "value": "home"},
-                   *({"name": name, "value": package} for name, package in projector.get("apps", {}).items())],
+                   *({"name": homekit_name(name), "value": package} for name, package in projector.get("apps", {}).items())],
         "onValue": "ON",
         "offValue": "OFF",
         # HomeKit's keys in its order (rewind, fast forward, next, previous, up, down, left, right,

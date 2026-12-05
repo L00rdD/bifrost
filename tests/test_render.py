@@ -79,6 +79,15 @@ class RenderTest(unittest.TestCase):
         self.assertEqual(tv["remoteKeyValues"][:2], ["VOLUME_UP", "VOLUME_DOWN"])
         self.assertNotIn("10.0.0.9", json.dumps(config))  # the projector's address stays with the hub
 
+    def test_names_end_with_a_letter_for_homekit(self):
+        _, _, config = self.render()
+        self.assertEqual(config["accessories"][3]["inputs"][2], {"name": "Disney Plus", "value": "com.disney.disneyplus"})
+
+    def test_bridge_only_on_the_pi_wifi(self):
+        # on every interface, the docker networks' addresses went out with its name and the iPhone lost it
+        _, _, config = self.render()
+        self.assertEqual(config["bridge"]["bind"], ["wlan0"])
+
     def test_missing_env_values(self):
         code, out, config = self.render(env="MQTT_USER=u\n")
         self.assertNotEqual(code, 0)
