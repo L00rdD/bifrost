@@ -1886,6 +1886,20 @@ class WhereaboutsTest(unittest.TestCase):
         WHEREABOUTS.write_text("not json")
         self.assertEqual(hub._load_whereabouts(), {})
 
+    def test_a_look_tries_once_more_on_a_new_connection_before_giving_up(self):
+        fake, real = FakeAdb(), hub.adb
+        hub.adb = fake
+        try:
+            fake.misses = 1  # the hub just restarted: adb has no connection yet
+            self.assertEqual(hub.look(self.projector), (True, "com.netflix.ninja"))
+            self.assertEqual(self.reconnected, [self.projector])
+            fake.misses = 2
+            with self.assertRaises(OSError):
+                hub.look(self.projector)
+            self.assertEqual(len(self.reconnected), 2)
+        finally:
+            hub.adb = real
+
     def test_cast_info_reads_the_cast_server(self):
         hub.cast_info = self._orig[0]
         server = ThreadingHTTPServer(("127.0.0.1", 0), CastHandler)

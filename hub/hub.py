@@ -797,16 +797,25 @@ def watch(pid: str) -> None:
             restarting = state["projectors"][pid]["restarting"]
         try:  # a restart is no turning off and on: the screen stays, HomeKit sees nothing
             if not restarting:
-                with adb_locks[pid]:
-                    on, app = probe(projector)
+                on, app = look(projector)
                 projector_seen(pid, on, app, None)
                 learn(pid)
         except OSError as e:
-            reconnect(projector)
             found = search(pid)
             projector_seen(pid, None, None, f"{e} ({found})" if found else str(e))
         pokes[pid].wait(_next_look(pid))
         pokes[pid].clear()
+
+
+def look(projector: dict) -> tuple[bool, str | None]:
+    """probe, once more after a new connection when it fails: the hub just (re)started has none yet,
+    and asleep for long, the projector leaves adb a dead one. Raises OSError when both fail."""
+    with adb_locks[projector["id"]]:
+        try:
+            return probe(projector)
+        except OSError:
+            reconnect(projector)
+            return probe(projector)
 
 
 def _next_look(pid: str) -> int:
