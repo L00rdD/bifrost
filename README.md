@@ -214,7 +214,7 @@ stays: a change of mind does not roll it up and down.
    Developer options > USB debugging (network adb, port 5555).
 2. Add a `[[projector]]` to `outlets.toml` (address, `cover`, the `apps` that become
    HomeKit inputs: `make adb CMD="shell cmd package query-activities -a android.intent.action.MAIN -c android.intent.category.LEANBACK_LAUNCHER --brief"`
-   lists them), give the projector a fixed lease, then `make deploy`.
+   lists them), then `make deploy`. No fixed lease needed: see below.
 3. The projector asks to allow the hub's adb: tick "always", allow. `make adb`
    shows `device` once it is done (`unauthorized` before). The key stays in `data/adb`.
 
@@ -223,6 +223,15 @@ The Home app gets a TV: on / off, the launcher (`home`, "Home" if omitted) and t
 for the sound. The dashboard's remote adds mute and settings. Standby keeps the network
 up on this projector, so it wakes from the Home app; a longer power cut and the hub
 shows it unreachable until it is back.
+
+The projector's address follows it. Once adb answers, the hub keeps the address and the
+projector's Cast id (`ssdp_udn`, from `:8008/setup/eureka_info`, which answers without adb)
+in `data/hub/projectors.json`. Out of reach, at most every 5 min, it asks its old address
+then every address of the /24 which one is the projector: by this id, or before it is
+known by its Cast name (`cast`, the `name` if omitted). Found elsewhere, adb goes there and
+the file keeps the new address, over `outlets.toml`'s. The dashboard shows what the search
+found: moved, nowhere (off at the plug, or asleep), or still there but its adb is silent
+(Developer options: network debugging off and on again).
 
 ## Origin
 

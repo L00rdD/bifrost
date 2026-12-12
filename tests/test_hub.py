@@ -12,7 +12,7 @@ import unittest
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta
-from http.server import ThreadingHTTPServer
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -22,6 +22,8 @@ SCHEDULES = Path(tempfile.mkdtemp()) / "hub" / "schedules.json"
 os.environ["SCHEDULES_FILE"] = str(SCHEDULES)
 EDITS = SCHEDULES.parent / "outlets.json"
 os.environ["OUTLET_EDITS_FILE"] = str(EDITS)
+WHEREABOUTS = SCHEDULES.parent / "projectors.json"
+os.environ["WHEREABOUTS_FILE"] = str(WHEREABOUTS)
 sys.path.insert(0, str(ROOT / "hub"))
 import hub  # noqa: E402
 
@@ -1799,3 +1801,118 @@ class MirrorTest(unittest.TestCase):
         self.listener.close()
         with self.assertRaises(OSError):
             next(self.mirror.watch())
+
+
+class WhereaboutsTest(unittest.TestCase):
+    """The projector's address follows it on the network: no fixed lease needed."""
+
+    UDN = "85b1b9e0-8a86-04b5-f3d8-5c12144eecec"
+
+    def setUp(self):
+        self.projector = hub.PROJECTOR_BY_ID["projector"]
+        self.address = self.projector["adb"]
+        self.casts = {}  # host -> what its Cast server says
+        self.asked = []
+        self.reconnected = []
+        self._orig = hub.cast_info, hub.reconnect
+        hub.cast_info = lambda host: self.asked.append(host) or self.casts.get(host)
+        hub.reconnect = self.reconnected.append
+        with hub.lock:
+            hub.whereabouts.clear()
+            hub.searches.clear()
+            hub.learned_at.clear()
+        WHEREABOUTS.unlink(missing_ok=True)
+
+    def tearDown(self):
+        hub.cast_info, hub.reconnect = self._orig
+        self.projector["adb"] = self.address
+        with hub.lock:
+            hub.whereabouts.clear()
+            hub.searches.clear()
+            hub.learned_at.clear()
+        WHEREABOUTS.unlink(missing_ok=True)
+
+    def saved(self):
+        return json.loads(WHEREABOUTS.read_text())
+
+    def test_found_elsewhere_by_its_name_adb_goes_there_and_it_is_kept(self):
+        self.casts["10.0.0.42"] = {"name": "Projector", "ssdp_udn": self.UDN}
+        self.casts["10.0.0.7"] = {"name": "Living room TV", "ssdp_udn": "other"}
+        self.assertEqual(hub.search("projector"), "moved to 10.0.0.42")
+        self.assertEqual(self.projector["adb"], "10.0.0.42:5555")
+        self.assertEqual(self.saved(), {"projector": {"adb": "10.0.0.42:5555"}})
+        self.assertEqual(self.reconnected, [self.projector])
+
+    def test_once_its_id_is_known_a_namesake_is_not_it(self):
+        with hub.lock:
+            hub.whereabouts["projector"] = {"udn": self.UDN}
+        self.casts["10.0.0.7"] = {"name": "Projector", "ssdp_udn": "other"}
+        self.casts["10.0.0.42"] = {"name": "Renamed", "ssdp_udn": self.UDN}
+        self.assertEqual(hub.search("projector"), "moved to 10.0.0.42")
+
+    def test_still_at_its_address_it_is_its_adb_that_is_off(self):
+        self.casts["10.0.0.9"] = {"name": "Projector"}
+        self.assertIn("network debugging", hub.search("projector"))
+        self.assertEqual(self.asked, ["10.0.0.9"])  # no need to ask the others
+        self.assertEqual(self.projector["adb"], self.address)
+
+    def test_nowhere_it_stays_where_it_was_and_the_next_search_waits(self):
+        self.assertIn("nowhere", hub.search("projector"))
+        self.assertEqual(len(self.asked), 254)
+        self.assertEqual(self.projector["adb"], self.address)
+        self.assertFalse(WHEREABOUTS.exists())
+        self.assertIn("nowhere", hub.search("projector"))  # what the last one found, no new search
+        self.assertEqual(len(self.asked), 254)
+
+    def test_reached_it_learns_its_id_once(self):
+        self.casts["10.0.0.9"] = {"name": "Projector", "ssdp_udn": self.UDN}
+        with hub.lock:
+            hub.searches["projector"] = (time.time(), "nowhere")
+        hub.learn("projector")
+        hub.learn("projector")
+        self.assertEqual(self.saved(), {"projector": {"adb": "10.0.0.9:5555", "udn": self.UDN}})
+        self.assertEqual(self.asked, ["10.0.0.9"])
+        self.assertNotIn("projector", hub.searches)  # reached: the next miss searches at once
+
+    def test_no_cast_server_at_its_address_it_does_not_ask_at_each_look(self):
+        hub.learn("projector")
+        hub.learn("projector")
+        self.assertEqual(self.asked, ["10.0.0.9"])
+        self.assertEqual(self.saved(), {"projector": {"adb": "10.0.0.9:5555"}})
+
+    def test_the_file_gives_the_last_address_known_unknown_projectors_ignored(self):
+        WHEREABOUTS.write_text(json.dumps({"projector": {"adb": "10.0.0.42:5555"}, "gone": {"adb": "x"}}))
+        self.assertEqual(hub._load_whereabouts(), {"projector": {"adb": "10.0.0.42:5555"}})
+        WHEREABOUTS.write_text("not json")
+        self.assertEqual(hub._load_whereabouts(), {})
+
+    def test_cast_info_reads_the_cast_server(self):
+        hub.cast_info = self._orig[0]
+        server = ThreadingHTTPServer(("127.0.0.1", 0), CastHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        port, hub.CAST_PORT = hub.CAST_PORT, server.server_address[1]
+        try:
+            self.assertEqual(hub.cast_info("127.0.0.1")["ssdp_udn"], self.UDN)
+            CastHandler.body = b"[]"
+            self.assertIsNone(hub.cast_info("127.0.0.1"))
+            CastHandler.body = b"<html>"
+            self.assertIsNone(hub.cast_info("127.0.0.1"))
+        finally:
+            CastHandler.body = CastHandler.answer
+            hub.CAST_PORT = port
+            server.shutdown()
+            server.server_close()
+        self.assertIsNone(hub.cast_info("127.0.0.1"))  # nobody answers
+
+
+class CastHandler(SimpleHTTPRequestHandler):
+    answer = json.dumps({"name": "Projector", "ssdp_udn": WhereaboutsTest.UDN}).encode()
+    body = answer
+
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(self.body)
+
+    def log_message(self, fmt, *args):
+        pass

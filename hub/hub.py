@@ -60,6 +60,8 @@ The projector (Google TV) ignores power keys from the Google TV remote protocol,
 drives it with adb (network debugging on, this hub allowed once on the projector's screen).
 Asleep for long, its Wi-Fi lets adb through only now and then: an ON or OFF tries again for
 3 minutes, dropping the dead connection adb keeps between two tries.
+Its address follows it, no fixed lease: out of reach, the hub asks every address of its network
+which one is the projector, by its Cast id (see search).
 When it turns on, from anywhere, its screen comes down; when it has been off for 5 minutes,
 the screen goes up (turned back on before that, the screen stays).
 It focuses as it wakes, before the screen is down: once the screen had the time to come down,
@@ -80,6 +82,8 @@ subscribe, QoS 0 publishes, ping) is all the hub needs."""
 from __future__ import annotations
 
 import collections
+import concurrent.futures
+import ipaddress
 import itertools
 import json
 import logging
@@ -154,6 +158,12 @@ COVER_BY_ID = {c["id"]: c for c in COVERS}
 COVER_CODES = {str(c[k]): (c["id"], k) for c in COVERS for k in ("up", "down", "stop")}
 PROJECTORS = CONFIG.get("projector", [])
 PROJECTOR_BY_ID = {p["id"]: p for p in PROJECTORS}
+# where each projector was found last, and its Cast id: {id: {"adb": "ip:port", "udn": "..."}}
+WHEREABOUTS_FILE = Path(os.environ.get("WHEREABOUTS_FILE", "/data/projectors.json"))
+CAST_PORT = 8008     # the projector's Cast server tells its name and id, adb or not
+CAST_TIMEOUT = 1     # s per address while searching the network
+SEARCH_EVERY = 300   # s between two searches of the network while the projector is out of reach
+SEARCHERS = 64       # addresses asked at once
 ADB = os.environ.get("ADB", "adb")
 PROJECTOR_POLL = 5  # s between two looks at the projector
 ASLEEP_POLL = 60    # s between two looks once it sleeps: each one wakes its Wi-Fi, and woken every 5 s
@@ -682,6 +692,104 @@ def reconnect(projector: dict) -> None:
             pass
 
 
+def _load_whereabouts() -> dict[str, dict]:
+    """The whereabouts file, for the projectors of outlets.toml. Missing or unreadable, none."""
+    try:
+        data = json.loads(WHEREABOUTS_FILE.read_text())
+    except (OSError, ValueError):
+        return {}
+    return {pid: w for pid, w in data.items() if pid in PROJECTOR_BY_ID and isinstance(w, dict)}
+
+
+whereabouts = _load_whereabouts()
+for _pid, _w in whereabouts.items():
+    if _w.get("adb"):
+        PROJECTOR_BY_ID[_pid]["adb"] = _w["adb"]
+searches: dict[str, tuple[float, str]] = {}  # the last search of the network: when, what it found
+learned_at: dict[str, float] = {}
+
+
+def _save_whereabouts() -> None:
+    """Writes the whereabouts file, whole. Under lock."""
+    WHEREABOUTS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = WHEREABOUTS_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(whereabouts, indent=1))
+    tmp.replace(WHEREABOUTS_FILE)
+
+
+def cast_info(host: str) -> dict | None:
+    """What the Cast server at host says of itself (name, ssdp_udn...), None when nobody answers."""
+    try:
+        with urllib.request.urlopen(f"http://{host}:{CAST_PORT}/setup/eureka_info", timeout=CAST_TIMEOUT) as r:
+            info = json.loads(r.read())
+    except (OSError, ValueError):
+        return None
+    return info if isinstance(info, dict) else None
+
+
+def _is_it(pid: str, info: dict | None) -> bool:
+    """Whether a Cast server is this projector: by its id once known, by its name before."""
+    if not info:
+        return False
+    with lock:
+        udn = whereabouts.get(pid, {}).get("udn")
+    if udn:
+        return info.get("ssdp_udn") == udn
+    cfg = PROJECTOR_BY_ID[pid]
+    return info.get("name") == cfg.get("cast", cfg["name"])
+
+
+def learn(pid: str) -> None:
+    """Once adb answers at an address, keeps it, with the Cast id of what answers there."""
+    projector = PROJECTOR_BY_ID[pid]
+    with lock:
+        w = whereabouts.setdefault(pid, {})
+        if w.get("adb") == projector["adb"] and w.get("udn"):
+            return
+        searches.pop(pid, None)
+        if time.time() - learned_at.get(pid, 0) < SEARCH_EVERY:  # no Cast server there: not each look
+            return
+        learned_at[pid] = time.time()
+    info = cast_info(projector["adb"].rsplit(":", 1)[0])
+    with lock:
+        w["adb"] = projector["adb"]
+        if info and info.get("ssdp_udn"):
+            w["udn"] = info["ssdp_udn"]
+        _save_whereabouts()
+
+
+def search(pid: str) -> str:
+    """Out of reach: asks every address of the projector's network which one it is now, at most every
+    SEARCH_EVERY s. Found elsewhere, adb goes there. Returns what the last search found, for the error."""
+    with lock:
+        at, found = searches.get(pid, (0.0, ""))
+    if time.time() - at < SEARCH_EVERY:
+        return found
+    found = _search(pid)
+    with lock:
+        searches[pid] = (time.time(), found)
+    return found
+
+
+def _search(pid: str) -> str:
+    projector = PROJECTOR_BY_ID[pid]
+    host, port = projector["adb"].rsplit(":", 1)
+    if _is_it(pid, cast_info(host)):
+        return "on the network, but its adb does not answer: network debugging off and on again"
+    hosts = [str(h) for h in ipaddress.ip_network(f"{host}/24", strict=False).hosts() if str(h) != host]
+    with concurrent.futures.ThreadPoolExecutor(SEARCHERS) as pool:
+        found = next((h for h, info in zip(hosts, pool.map(cast_info, hosts)) if _is_it(pid, info)), None)
+    if not found:
+        return "nowhere on the network: off at the plug, or asleep"
+    projector["adb"] = f"{found}:{port}"
+    with lock:
+        whereabouts.setdefault(pid, {})["adb"] = projector["adb"]
+        _save_whereabouts()
+    log.info("%s found at %s, adb goes there", pid, found)
+    reconnect(projector)
+    return f"moved to {found}"
+
+
 def watch(pid: str) -> None:
     projector = PROJECTOR_BY_ID[pid]
     while True:
@@ -692,9 +800,11 @@ def watch(pid: str) -> None:
                 with adb_locks[pid]:
                     on, app = probe(projector)
                 projector_seen(pid, on, app, None)
+                learn(pid)
         except OSError as e:
-            projector_seen(pid, None, None, str(e))
             reconnect(projector)
+            found = search(pid)
+            projector_seen(pid, None, None, f"{e} ({found})" if found else str(e))
         pokes[pid].wait(_next_look(pid))
         pokes[pid].clear()
 
