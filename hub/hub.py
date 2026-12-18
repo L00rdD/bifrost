@@ -24,13 +24,16 @@ status of the whole thing for the d-mediaserver home page.
                                           {"declare": 0}, as /set, /press and /declare do
 
   bifrost/projector/<id>/set  ON / OFF, /key  DPAD_UP..., /app/set  <package> or home -> over ADB
-  bifrost/projector/<id>/state  ON / OFF, /app  <package>, home or screensaver  <- retained, polled every 5 s
+  bifrost/projector/<id>/state  ON / OFF, /app  <package>, home or screensaver  <- retained, from its
+                                                 launcher's heartbeat, or a look over adb without one
   POST :8582/api/projectors/<id>       -> {"on": true}, {"key": "HOME"}, {"app": "<package>"},
                                           {"tap": [x, y]} (0-1 across the screen, from the top left),
                                           {"focus": true} (the lens focuses again), {"restart": true} or
                                           {"close": ["<package>", ...]} (those apps stopped, all at once:
                                           never the vital one nor those the projector keeps)
   GET :8582/api/projectors/<id>/screen.mjpg  -> what the projector shows, as Vysor would (MJPEG)
+  POST :8582/api/projectors/<id>/heartbeat   -> {"on": true, "app": "home"}: its launcher (Pensieve) says
+                                                how it is, every 10 s and as soon as something changes
 
 The codes live in outlets.toml, and in EDITS_FILE for the outlets added from the dashboard.
 Homebridge gets those through its UI's API (HB_UI_USER, HB_UI_PASS): the dashboard asks once
@@ -62,6 +65,12 @@ Asleep for long, its Wi-Fi lets adb through only now and then: an ON or OFF trie
 3 minutes, dropping the dead connection adb keeps between two tries.
 Its address follows it, no fixed lease: out of reach, the hub asks every address of its network
 which one is the projector, by its Cast id (see search).
+Its launcher, always alive in it, sends a heartbeat every 10 s and at once when the projector wakes,
+dreams, falls asleep or shows another app: on and the app in front come from it, with no adb and no
+wait for the next look. Fresh beats (HEARTBEAT_FOR), and the watch leaves adb alone; silent, as it is
+once asleep or without its launcher, the watch looks over adb as before. A beat from another address
+than adb's moves adb there, once the Cast server there has said it is the projector: behind Docker,
+the address a beat comes from may be the host's.
 When it turns on, from anywhere, its screen comes down; when it has been off for 5 minutes,
 the screen goes up (turned back on before that, the screen stays).
 It focuses as it wakes, before the screen is down: once the screen had the time to come down,
@@ -166,6 +175,7 @@ SEARCH_EVERY = 300   # s between two searches of the network while the projector
 SEARCHERS = 64       # addresses asked at once
 ADB = os.environ.get("ADB", "adb")
 PROJECTOR_POLL = 5  # s between two looks at the projector
+HEARTBEAT_FOR = 30  # s a heartbeat stands for: the launcher sends one every 10 s, the watch needs no adb meanwhile
 ASLEEP_POLL = 60    # s between two looks once it sleeps: each one wakes its Wi-Fi, and woken every 5 s
                     # all night long, it is the suspect when it hangs as it turns on, no light until unplugged
 WAKE_FOR = 180      # s an ON or OFF keeps trying: in deep sleep the projector's Wi-Fi answers adb only now and then
@@ -225,6 +235,8 @@ for _p in PROJECTORS:  # these end up in shell commands
     if "reboot_at" in _p and not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", _p["reboot_at"]):
         raise SystemExit(f"projector {_p['id']}: reboot_at = {_p['reboot_at']!r}, expected HH:MM")
 pokes = {p["id"]: threading.Event() for p in PROJECTORS}      # look at the projector now
+heartbeats: dict[str, float] = {}                              # monotonic time of the last heartbeat, per projector
+senders: dict[str, tuple[float, str]] = {}                     # the last address a heartbeat came from that was not adb's: when, which
 orders = {p["id"]: 0 for p in PROJECTORS}                      # the last order's number: a newer one ends the tries of an older
 adb_locks = {p["id"]: threading.Lock() for p in PROJECTORS}   # one adb command at a time
 lock = threading.Lock()
@@ -584,6 +596,25 @@ def projector_seen(pid: str, on: bool | None, app: str | None, error: str | None
         _screen_follows(pid, before, on)
 
 
+def heartbeat(pid: str, on: bool, app: str | None, host: str) -> None:
+    """The projector's launcher says how it is, every few seconds and at each change: on or off, and
+    the app in front in the hub's own words (home, screensaver or a package). From another address
+    than adb's, the Cast server there is asked whether the projector moved (see _came_from)."""
+    with lock:
+        heartbeats[pid] = time.monotonic()
+        restarting = state["projectors"][pid]["restarting"]
+    if not restarting:  # a restart is no turning off and on: the screen stays, as for the watch
+        projector_seen(pid, on, app if on else None, None)
+    if host != PROJECTOR_BY_ID[pid]["adb"].rsplit(":", 1)[0]:
+        threading.Thread(target=_came_from, args=(pid, host), daemon=True, name=f"moved-{pid}").start()
+
+
+def beating(pid: str) -> bool:
+    """Whether the launcher's last heartbeat is fresh enough to stand for a look."""
+    with lock:
+        return time.monotonic() - heartbeats.get(pid, float("-inf")) < HEARTBEAT_FOR
+
+
 def _remember(pid: str, on: bool | None, app: str | None, error: str | None) -> tuple[bool | None, bool]:
     """Keeps what the look found: the last known state before it, and whether it changed."""
     with lock:
@@ -781,30 +812,55 @@ def _search(pid: str) -> str:
         found = next((h for h, info in zip(hosts, pool.map(cast_info, hosts)) if _is_it(pid, info)), None)
     if not found:
         return "nowhere on the network: off at the plug, or asleep"
-    projector["adb"] = f"{found}:{port}"
-    with lock:
-        whereabouts.setdefault(pid, {})["adb"] = projector["adb"]
-        _save_whereabouts()
-    log.info("%s found at %s, adb goes there", pid, found)
-    reconnect(projector)
+    _moved(pid, found, "found at")
     return f"moved to {found}"
 
 
-def watch(pid: str) -> None:
+def _came_from(pid: str, host: str) -> None:
+    """A heartbeat came from another address than adb's: the Cast server there says whether it is the
+    projector, moved, or not (behind Docker, a beat may come from the host's own address). Each
+    address is asked at most every SEARCH_EVERY s, not at each beat."""
+    with lock:
+        at, asked = senders.get(pid, (0.0, ""))
+        if asked == host and time.time() - at < SEARCH_EVERY:
+            return
+        senders[pid] = (time.time(), host)
+    if _is_it(pid, cast_info(host)):
+        _moved(pid, host, "heard from")
+
+
+def _moved(pid: str, host: str, how: str) -> None:
+    """adb goes to host from now on, on a new connection, and the file keeps the address."""
     projector = PROJECTOR_BY_ID[pid]
+    projector["adb"] = f"{host}:{projector['adb'].rsplit(':', 1)[1]}"
+    with lock:
+        whereabouts.setdefault(pid, {})["adb"] = projector["adb"]
+        _save_whereabouts()
+    log.info("%s %s %s, adb goes there", pid, how, host)
+    reconnect(projector)
+
+
+def watch(pid: str) -> None:
     while True:
-        with lock:
-            restarting = state["projectors"][pid]["restarting"]
-        try:  # a restart is no turning off and on: the screen stays, HomeKit sees nothing
-            if not restarting:
-                on, app = look(projector)
-                projector_seen(pid, on, app, None)
-                learn(pid)
-        except OSError as e:
-            found = search(pid)
-            projector_seen(pid, None, None, f"{e} ({found})" if found else str(e))
+        _watch_once(pid)
         pokes[pid].wait(_next_look(pid))
         pokes[pid].clear()
+
+
+def _watch_once(pid: str) -> None:
+    """One look at the projector over adb, unless it restarts (no turning off and on: the screen
+    stays, HomeKit sees nothing) or its launcher's beats are fresh (they say it all, no adb meanwhile)."""
+    with lock:
+        restarting = state["projectors"][pid]["restarting"]
+    if restarting or beating(pid):
+        return
+    try:
+        on, app = look(PROJECTOR_BY_ID[pid])
+        projector_seen(pid, on, app, None)
+        learn(pid)
+    except OSError as e:
+        found = search(pid)
+        projector_seen(pid, None, None, f"{e} ({found})" if found else str(e))
 
 
 def look(projector: dict) -> tuple[bool, str | None]:
@@ -1710,17 +1766,23 @@ def snapshot() -> dict:
                         "position": None if (p := _position(c["id"])) is None else round(p),
                         "moving": {1: "down", -1: "up"}.get(state["covers"][c["id"]]["dir"]),
                         "target": state["covers"][c["id"]]["target"]} for c in COVERS],
-            "projectors": [{"id": p["id"], "name": p["name"], "cover": p.get("cover"),
-                            # the launcher first, under its HomeKit name: opening it wakes the projector and sends HOME
-                            "apps": [{"name": p.get("home", "Home"), "package": HOME},
-                                     *({"name": n, "package": a} for n, a in p.get("apps", {}).items())],
-                            **{k: v for k, v in state["projectors"][p["id"]].items() if k not in ("known", "closes_at")},
-                            "closes_at": (datetime.fromtimestamp(t).astimezone().isoformat(timespec="seconds")
-                                          if (t := state["projectors"][p["id"]]["closes_at"]) else None)}
-                           for p in PROJECTORS],
+            "projectors": [_projector_snapshot(p) for p in PROJECTORS],
             "presences": [_presence(d) for d in PRESENCES],
             "last_code": {k: v for k, v in state["last_code"].items() if k != "ts"} if state["last_code"] else None,
         }
+
+
+def _projector_snapshot(p: dict) -> dict:
+    """One projector for the status: its apps, its state, the seconds since its launcher's last
+    heartbeat (None before the first) and when its screen goes up. Under lock."""
+    s = state["projectors"][p["id"]]
+    return {"id": p["id"], "name": p["name"], "cover": p.get("cover"),
+            # the launcher first, under its HomeKit name: opening it wakes the projector and sends HOME
+            "apps": [{"name": p.get("home", "Home"), "package": HOME},
+                     *({"name": n, "package": a} for n, a in p.get("apps", {}).items())],
+            **{k: v for k, v in s.items() if k not in ("known", "closes_at")},
+            "heartbeat": round(time.monotonic() - heartbeats[p["id"]]) if p["id"] in heartbeats else None,
+            "closes_at": datetime.fromtimestamp(s["closes_at"]).astimezone().isoformat(timespec="seconds") if s["closes_at"] else None}
 
 
 def _presence(d: dict) -> dict:
@@ -1758,6 +1820,14 @@ def _projector_body(body: dict) -> None:
         raise ValueError
 
 
+def _heartbeat_body(body: dict) -> tuple[bool, str | None]:
+    """What a heartbeat says: on, and the app in front (home, screensaver, a package or null). Raises ValueError otherwise."""
+    on, app = body.get("on"), body.get("app")
+    if set(body) != {"on", "app"} or not isinstance(on, bool) or not (app is None or app in (HOME, SCREENSAVER) or _is_package(app)):
+        raise ValueError
+    return on, app
+
+
 def _outlet_body(body: dict) -> bool:
     """{"on": true} or {"on": false}: the outlet's new state. Raises otherwise."""
     on = body["on"]
@@ -1791,6 +1861,7 @@ POST_BODIES = {"outlets": _outlet_body, "covers": _cover_body, "projectors": _pr
                "presences": _presence_body}
 NOUNS = {"covers": "cover", "projectors": "projector", "presences": "presence"}
 SCHEDULE_EXPECTED = 'expected a list of up to 20 rules {"at": "HH:MM", "on": true, "days": [1-7]} (days: 1 = Monday, all if omitted)'
+HEARTBEAT_EXPECTED = 'expected {"on": true, "app": "home" | "screensaver" | "<package>" | null}'
 POST_EXPECTED = {"outlets": 'expected {"on": true} or {"on": false}',
                  "covers": 'expected {"position": 0-100}, {"stop": true}, {"press": "up"} or {"declare": 0}',
                  "projectors": 'expected {"on": true}, {"key": "HOME"}, {"app": "<package>"}, {"tap": [0.5, 0.5]}, '
@@ -1853,10 +1924,8 @@ class Handler(SimpleHTTPRequestHandler):
         # No CORS here, and JSON only: a browser asks first (preflight) before posting JSON to
         # another origin, gets no answer, and gives up. So a web page elsewhere cannot switch.
         parts = self.path.split("?", 1)[0].strip("/").split("/")
-        if parts == ["api", "outlets"]:
-            return self._edit(201, add_outlet)
-        if parts == ["api", "homebridge"]:
-            return self._sync()
+        if self._post_aside(parts):
+            return
         kind = parts[1] if len(parts) == 3 and parts[0] == "api" else None
         device = POST_KINDS.get(kind, {}).get(parts[2]) if kind else None
         if not device:
@@ -1939,6 +2008,31 @@ class Handler(SimpleHTTPRequestHandler):
         except Refused as e:
             return self._json(e.status, {"error": str(e)})
         self._json(status, answer)
+
+    def _post_aside(self, parts: list[str]) -> bool:
+        """The POSTs that are no order to a device: an outlet added, Homebridge synced, a heartbeat. Whether one answered."""
+        if parts == ["api", "outlets"]:
+            self._edit(201, add_outlet)
+        elif parts == ["api", "homebridge"]:
+            self._sync()
+        elif len(parts) == 4 and parts[:2] == ["api", "projectors"] and parts[3] == "heartbeat":
+            self._heartbeat(parts[2])
+        else:
+            return False
+        return True
+
+    def _heartbeat(self, pid: str) -> None:
+        """POST /api/projectors/<id>/heartbeat {"on": true, "app": "home"}: the projector's launcher says how it is."""
+        if pid not in PROJECTOR_BY_ID:
+            return self._json(404, {"error": "unknown projector"})
+        if not self._is_json():
+            return self._json(415, {"error": "send JSON"})
+        try:
+            on, app = _heartbeat_body(json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0))))
+        except (ValueError, TypeError, AttributeError):
+            return self._json(400, {"error": HEARTBEAT_EXPECTED})
+        heartbeat(pid, on, app, self.client_address[0])
+        self._json(200, {"id": pid, "on": on, "app": app})
 
     def _sync(self) -> None:
         """POST /api/homebridge {}: Homebridge gets the outlets as they are now, the hub tells how in /api/status.json."""
