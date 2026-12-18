@@ -1386,6 +1386,57 @@ class WebTest(unittest.TestCase):
         self.assertEqual(self.post("/api/projectors/projector/heartbeat", '{"on": true, "app": null}', "text/plain")[0], 415)
         self.assertEqual(len(self.sock.published), 2)
 
+    def test_orders_go_to_the_linked_launcher_and_the_rest_over_adb(self):
+        fake, real, keepalive = FakeAdb(), hub.adb, hub.LINK_KEEPALIVE
+        hub.adb, hub.LINK_KEEPALIVE = fake, 0.2
+        with hub.lock:
+            hub.state["projectors"]["projector"].update(on=None, known=None, app=None, error=None, restarting=False)
+            hub.heartbeats.clear()
+        try:
+            stream = urllib.request.urlopen(self.url + "/api/projectors/projector/orders", timeout=5)
+            self.assertEqual(stream.headers["Content-Type"], "text/event-stream")
+            self.assertEqual(stream.readline(), b": linked\n")
+            self.assertTrue(hub.snapshot()["projectors"][0]["linked"])
+            # linked but not beating: adb takes the key
+            self.assertEqual(self.post("/api/projectors/projector", '{"key": "DPAD_UP"}')[0], 202)
+            self.assertTrue(fake.done.wait(2))
+            self.assertEqual(fake.commands, ["input keyevent KEYCODE_DPAD_UP"])
+            self.assertEqual(self.post("/api/projectors/projector/heartbeat", '{"on": true, "app": "home"}')[0], 200)
+            self.assertTrue(hub.linked("projector"))
+            for body, order in (('{"key": "DPAD_DOWN"}', {"key": "DPAD_DOWN"}), ('{"app": "com.netflix.ninja"}', {"app": "com.netflix.ninja"}),
+                                ('{"app": "home"}', {"app": "home"}), ('{"tap": [0.5, 0.25]}', {"tap": [0.5, 0.25]})):
+                self.assertEqual(self.post("/api/projectors/projector", body)[0], 202)
+                line = stream.readline()
+                while not line.startswith(b"data:"):  # comments and blank lines in between
+                    line = stream.readline()
+                self.assertEqual(json.loads(line[5:]), order)
+            fake.done.clear()
+            self.assertEqual(self.post("/api/projectors/projector", '{"key": "MENU"}')[0], 202)  # not the launcher's: adb
+            self.assertTrue(fake.done.wait(2))
+            self.assertEqual(fake.commands[-1], "input keyevent KEYCODE_MENU")
+            fake.done.clear()
+            self.assertEqual(self.post("/api/projectors/projector", '{"focus": true}')[0], 202)  # adb only
+            self.assertTrue(fake.done.wait(2))
+            self.assertIn("am broadcast", fake.commands[-1])
+            # a second launcher replaces the first, whose stream ends
+            second = urllib.request.urlopen(self.url + "/api/projectors/projector/orders", timeout=5)
+            self.assertEqual(second.readline(), b": linked\n")
+            self.assertEqual(stream.read(), b"\n")  # what was left of the first stream, then its end
+            self.assertTrue(hub.linked("projector"))
+            second.close()  # gone without a word: noticed at the next keepalive
+            end = time.time() + 2
+            while time.time() < end and hub.linked("projector"):
+                time.sleep(0.05)
+            self.assertFalse(hub.linked("projector"))
+            self.assertFalse(hub.snapshot()["projectors"][0]["linked"])
+            with self.assertRaises(urllib.error.HTTPError):
+                urllib.request.urlopen(self.url + "/api/projectors/nope/orders", timeout=5)
+        finally:
+            hub.adb, hub.LINK_KEEPALIVE = real, keepalive
+            with hub.lock:
+                hub.links.clear()
+                hub.heartbeats.clear()
+
     def test_post_tells_the_presence(self):
         self.assertEqual(self.post("/api/presences/desk", '{"idle": 1.5}'), (200, {"id": "desk", "present": True}))
         self.assertEqual(self.sock.published, [("433/send", "3333", False)])
