@@ -219,6 +219,13 @@ know, and the screen follows within a second instead of at the next look; silent
 projector is once asleep, the hub looks over adb as before. The dashboard's status shows
 the seconds since the last beat.
 
+Pensieve also keeps a stream of orders open, `GET /api/projectors/<id>/orders` (Server-Sent
+Events). Linked, awake and beating, it gets the keys it can do itself through its
+accessibility service (the arrows, select, back, home, the volume, play/pause, settings),
+the apps to open and the taps, and adb is not needed: with network debugging off, the
+remote still works. On, off, the other keys, focus, closing apps, restarts and the mirror
+go over adb as before, as does everything while Pensieve is not linked.
+
 1. On the projector: Settings > System > About, press Build seven times; then
    Developer options > USB debugging (network adb, port 5555).
 2. Add a `[[projector]]` to `outlets.toml` (address, `cover`, the `apps` that become

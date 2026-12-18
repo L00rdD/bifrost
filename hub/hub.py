@@ -34,6 +34,8 @@ status of the whole thing for the d-mediaserver home page.
   GET :8582/api/projectors/<id>/screen.mjpg  -> what the projector shows, as Vysor would (MJPEG)
   POST :8582/api/projectors/<id>/heartbeat   -> {"on": true, "app": "home"}: its launcher (Pensieve) says
                                                 how it is, every 10 s and as soon as something changes
+  GET :8582/api/projectors/<id>/orders       -> the orders for the launcher, as Server-Sent Events: a key of
+                                                LAUNCHER_KEYS, an app to open or a tap, which it does itself
 
 The codes live in outlets.toml, and in EDITS_FILE for the outlets added from the dashboard.
 Homebridge gets those through its UI's API (HB_UI_USER, HB_UI_PASS): the dashboard asks once
@@ -71,6 +73,11 @@ wait for the next look. Fresh beats (HEARTBEAT_FOR), and the watch leaves adb al
 once asleep or without its launcher, the watch looks over adb as before. A beat from another address
 than adb's moves adb there, once the Cast server there has said it is the projector: behind Docker,
 the address a beat comes from may be the host's.
+The launcher also keeps a stream of orders open (see orders): linked, awake and beating, it gets the
+keys it knows (the arrows, select, back, home, the volume, play/pause, settings), the apps to open and
+the taps, and does them itself, with no adb: adb off, the remote still works. Anything else (on, off,
+the other keys, focus, close, restart, the mirror) goes over adb as before, and so does everything
+while the launcher is not linked.
 When it turns on, from anywhere, its screen comes down; when it has been off for 5 minutes,
 the screen goes up (turned back on before that, the screen stays).
 It focuses as it wakes, before the screen is down: once the screen had the time to come down,
@@ -97,6 +104,7 @@ import itertools
 import json
 import logging
 import os
+import queue
 import random
 import re
 import socket
@@ -175,6 +183,10 @@ SEARCH_EVERY = 300   # s between two searches of the network while the projector
 SEARCHERS = 64       # addresses asked at once
 ADB = os.environ.get("ADB", "adb")
 PROJECTOR_POLL = 5  # s between two looks at the projector
+LINK_KEEPALIVE = 10  # s between two comments on the orders stream while there is no order: the launcher drops a stream quiet for 45 s
+# the keys the launcher does itself (accessibility actions, the volume, play/pause, its own panel); the others go over adb
+LAUNCHER_KEYS = frozenset({"DPAD_UP", "DPAD_DOWN", "DPAD_LEFT", "DPAD_RIGHT", "DPAD_CENTER", "HOME", "BACK",
+                           "VOLUME_UP", "VOLUME_DOWN", "VOLUME_MUTE", "MEDIA_PLAY_PAUSE", "SETTINGS"})
 HEARTBEAT_FOR = 30  # s a heartbeat stands for: the launcher sends one every 10 s, the watch needs no adb meanwhile
 ASLEEP_POLL = 60    # s between two looks once it sleeps: each one wakes its Wi-Fi, and woken every 5 s
                     # all night long, it is the suspect when it hangs as it turns on, no light until unplugged
@@ -236,6 +248,7 @@ for _p in PROJECTORS:  # these end up in shell commands
         raise SystemExit(f"projector {_p['id']}: reboot_at = {_p['reboot_at']!r}, expected HH:MM")
 pokes = {p["id"]: threading.Event() for p in PROJECTORS}      # look at the projector now
 heartbeats: dict[str, float] = {}                              # monotonic time of the last heartbeat, per projector
+links: dict[str, queue.Queue] = {}                             # the launcher's open stream of orders, per projector
 senders: dict[str, tuple[float, str]] = {}                     # the last address a heartbeat came from that was not adb's: when, which
 orders = {p["id"]: 0 for p in PROJECTORS}                      # the last order's number: a newer one ends the tries of an older
 adb_locks = {p["id"]: threading.Lock() for p in PROJECTORS}   # one adb command at a time
@@ -613,6 +626,27 @@ def beating(pid: str) -> bool:
     """Whether the launcher's last heartbeat is fresh enough to stand for a look."""
     with lock:
         return time.monotonic() - heartbeats.get(pid, float("-inf")) < HEARTBEAT_FOR
+
+
+def linked(pid: str) -> bool:
+    """Whether the launcher can take an order now: its stream of orders open, the projector awake and beating."""
+    with lock:
+        ready = pid in links and state["projectors"][pid]["on"] is True
+    return ready and beating(pid)
+
+
+def _via_launcher(pid: str, key: str | None, app: str | None, tap: tuple[float, float] | None) -> bool:
+    """Hands the order to the launcher when it is linked and knows it: a key of LAUNCHER_KEYS, an app to
+    open (home included) or a tap. Whether it did; otherwise adb takes it."""
+    if not (key or app or tap) or (key and key not in LAUNCHER_KEYS) or not linked(pid):
+        return False
+    order = {"key": key} if key else {"app": app} if app else {"tap": list(tap)}
+    with lock:
+        link = links.get(pid)
+    if link is None:
+        return False
+    link.put(order)
+    return True
 
 
 def _remember(pid: str, on: bool | None, app: str | None, error: str | None) -> tuple[bool | None, bool]:
@@ -1061,6 +1095,8 @@ def projector_command(pid: str, on: bool | None = None, key: str | None = None, 
     def run():
         if restart:
             return reboot(pid, "asked")
+        if _launcher_takes(pid, on, key, app, tap, focus, close):
+            return
         try:
             if on is not None or app:
                 power()
@@ -1069,12 +1105,28 @@ def projector_command(pid: str, on: bool | None = None, key: str | None = None, 
                 if close:
                     _close(projector, close)
             if not tap:  # a tap is no news
-                log.info("%s -> %s", pid, "ON" if on else "OFF" if on is False else "focus" if focus
-                         else "close" if close else key or app)
+                log.info("%s -> %s", pid, _told(on, key, app, focus, close))
         except OSError as e:
             log.warning("%s: %s", pid, e)
         pokes[pid].set()
     threading.Thread(target=run, daemon=True, name=f"projector-{pid}").start()
+
+
+def _launcher_takes(pid: str, on: bool | None, key: str | None, app: str | None, tap: tuple[float, float] | None,
+                    focus: bool, close: list[str] | None) -> bool:
+    """Whether the launcher took the order instead of adb (see _via_launcher): a key, an app or a tap
+    alone, never on, off, focus or close. A stream the launcher left without a word is noticed at
+    the next keepalive: an order handed to it meanwhile is lost."""
+    if focus or close or on is not None or not _via_launcher(pid, key, app, tap):
+        return False
+    if not tap:
+        log.info("%s -> %s, by its launcher", pid, key or app)
+    return True
+
+
+def _told(on: bool | None, key: str | None, app: str | None, focus: bool, close: list[str] | None) -> str:
+    """The order, for the log."""
+    return "ON" if on else "OFF" if on is False else "focus" if focus else "close" if close else key or app
 
 
 def _order(projector: dict, key: str | None, app: str | None, tap: tuple[float, float] | None, focus: bool) -> None:
@@ -1774,7 +1826,8 @@ def snapshot() -> dict:
 
 def _projector_snapshot(p: dict) -> dict:
     """One projector for the status: its apps, its state, the seconds since its launcher's last
-    heartbeat (None before the first) and when its screen goes up. Under lock."""
+    heartbeat (None before the first), whether its launcher listens for orders, and when its
+    screen goes up. Under lock."""
     s = state["projectors"][p["id"]]
     return {"id": p["id"], "name": p["name"], "cover": p.get("cover"),
             # the launcher first, under its HomeKit name: opening it wakes the projector and sends HOME
@@ -1782,6 +1835,7 @@ def _projector_snapshot(p: dict) -> dict:
                      *({"name": n, "package": a} for n, a in p.get("apps", {}).items())],
             **{k: v for k, v in s.items() if k not in ("known", "closes_at")},
             "heartbeat": round(time.monotonic() - heartbeats[p["id"]]) if p["id"] in heartbeats else None,
+            "linked": p["id"] in links,  # its stream of orders is open
             "closes_at": datetime.fromtimestamp(s["closes_at"]).astimezone().isoformat(timespec="seconds") if s["closes_at"] else None}
 
 
@@ -1888,11 +1942,52 @@ class Handler(SimpleHTTPRequestHandler):
         if path in ("/api/status.json", "/health"):
             return self._json(200, snapshot(), cors=True)
         parts = path.strip("/").split("/")
-        if len(parts) == 4 and parts[:2] == ["api", "projectors"] and parts[3] == "screen.mjpg":
-            if parts[2] not in mirrors:
+        if len(parts) == 4 and parts[:2] == ["api", "projectors"] and parts[3] in ("screen.mjpg", "orders"):
+            if parts[2] not in PROJECTOR_BY_ID:
                 return self._json(404, {"error": "unknown projector"})
-            return self._mirror(mirrors[parts[2]])
+            return self._mirror(mirrors[parts[2]]) if parts[3] == "screen.mjpg" else self._orders(parts[2])
         return super().do_GET()
+
+    def _orders(self, pid: str) -> None:
+        """GET /api/projectors/<id>/orders: the launcher's stream of orders, Server-Sent Events, one
+        `data:` per order and a comment every LINK_KEEPALIVE s meanwhile. One launcher per projector:
+        a new stream ends the one before. The launcher asleep says nothing: its stream ends only when
+        the connection does, or a new one comes."""
+        link: queue.Queue = queue.Queue()
+        with lock:
+            before = links.get(pid)
+            links[pid] = link
+        if before is not None:
+            before.put(None)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        try:
+            self._event(b": linked\n\n")
+            self._stream_orders(link)
+        except OSError:  # the launcher left
+            pass
+        finally:
+            with lock:
+                if links.get(pid) is link:
+                    del links[pid]
+            self.close_connection = True
+
+    def _stream_orders(self, link: queue.Queue) -> None:
+        """Each order as it comes, a comment meanwhile, until None: the stream was replaced."""
+        while True:
+            try:
+                order = link.get(timeout=LINK_KEEPALIVE)
+            except queue.Empty:
+                self._event(b": beat\n\n")
+                continue
+            if order is None:
+                return
+            self._event(b"data: %s\n\n" % json.dumps(order).encode())
+
+    def _event(self, data: bytes) -> None:
+        self.wfile.write(data)
+        self.wfile.flush()
 
     def _mirror(self, mirror: Mirror) -> None:
         """MJPEG: one JPEG after the other in a never-ending response, which <img> shows as video.

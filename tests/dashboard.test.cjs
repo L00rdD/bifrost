@@ -267,6 +267,8 @@ test("the projector in every state", async (t) => {
     [{ app: null, cover: null }, "On"],
     [{ on: false, app: null }, "Off"],
     [{ heartbeat: 4 }, "On · Netflix · the screen follows · launcher beating"],
+    [{ heartbeat: 4, linked: true }, "On · Netflix · the screen follows · launcher linked"],
+    [{ heartbeat: 40, linked: true }, "On · Netflix · the screen follows · launcher silent for 40 s"],
     [{ on: false, app: null, heartbeat: 45 }, "Off · launcher silent for 45 s"],
     [{ on: null, heartbeat: 7200 }, "unreachable · launcher silent for 2 h"],
   ];

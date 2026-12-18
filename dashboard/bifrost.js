@@ -380,10 +380,12 @@ function offState(p) {
   return p.closes_at ? `Off · the screen goes up at ${new Date(p.closes_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : "Off";
 }
 
-// " · " and the launcher's heartbeat: beating while fresh (the hub needs no adb then), else silent for how long
+// " · " and the launcher's heartbeat: linked while fresh and its stream of orders is open (the remote
+// needs no adb then), beating while fresh only, else silent for how long
 function heartbeatNote(p) {
   if (p.heartbeat === null || p.heartbeat === undefined) return "";
-  return p.heartbeat < 30 ? " · launcher beating" : ` · launcher silent for ${duration(p.heartbeat)}`;
+  if (p.heartbeat >= 30) return ` · launcher silent for ${duration(p.heartbeat)}`;
+  return p.linked ? " · launcher linked" : " · launcher beating";
 }
 
 // 45 s, 3 min, 2 h
