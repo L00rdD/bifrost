@@ -368,9 +368,27 @@ function paintProjector(p) {
 
 // What the projector does, as the hub last saw it
 function projectorState(p) {
-  if (p.on === null) return `unreachable${p.error ? " · " + p.error : ""}`;
-  if (p.on) return `On${projectorApp(p)}${p.cover ? " · the screen follows" : ""}`;
+  const said = p.on === null ? `unreachable${p.error ? " · " + p.error : ""}` : p.on ? onState(p) : offState(p);
+  return said + heartbeatNote(p);
+}
+
+function onState(p) {
+  return `On${projectorApp(p)}${p.cover ? " · the screen follows" : ""}`;
+}
+
+function offState(p) {
   return p.closes_at ? `Off · the screen goes up at ${new Date(p.closes_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : "Off";
+}
+
+// " · " and the launcher's heartbeat: beating while fresh (the hub needs no adb then), else silent for how long
+function heartbeatNote(p) {
+  if (p.heartbeat === null || p.heartbeat === undefined) return "";
+  return p.heartbeat < 30 ? " · launcher beating" : ` · launcher silent for ${duration(p.heartbeat)}`;
+}
+
+// 45 s, 3 min, 2 h
+function duration(seconds) {
+  return seconds < 60 ? `${seconds} s` : seconds < 3600 ? `${Math.round(seconds / 60)} min` : `${Math.round(seconds / 3600)} h`;
 }
 
 // " · " and the app in front, under its name when the dashboard knows it

@@ -266,6 +266,9 @@ test("the projector in every state", async (t) => {
     [{ app: "org.other.app" }, "On · org.other.app · the screen follows"],
     [{ app: null, cover: null }, "On"],
     [{ on: false, app: null }, "Off"],
+    [{ heartbeat: 4 }, "On · Netflix · the screen follows · launcher beating"],
+    [{ on: false, app: null, heartbeat: 45 }, "Off · launcher silent for 45 s"],
+    [{ on: null, heartbeat: 7200 }, "unreachable · launcher silent for 2 h"],
   ];
   const p = await open(t, status({ projectors: [projector()] }));
   const k = p.card("projector", "projector");
@@ -280,6 +283,9 @@ test("the projector in every state", async (t) => {
   await p.tick(5000);
   assert.match(p.text(".when", k), /^Off · the screen goes up at \d/);
   assert.deepEqual(k.querySelectorAll(".apps button").map((b) => b.classList.contains("front")), [false, false, false]);
+  p.status = status({ projectors: [projector({ on: false, app: null, closes_at: closes, heartbeat: 150 })] });
+  await p.tick(5000);
+  assert.match(p.text(".when", k), /^Off · the screen goes up at \d.* · launcher silent for 3 min$/);
 });
 
 test("the projector's switch: turning on until it is, or for 20 s at most", async (t) => {
