@@ -25,7 +25,7 @@ and talks to the hub:
 | `bifrost/cover/<id>/press` | `up`, `down`, `stop` | sends the button as the remote would, whatever the hub reckons; its own stop follows after the measured time at the latest |
 | `bifrost/cover/<id>/declare` | `0`-`100` | where the cover really is: the hub takes it as its position, nothing moves |
 | `bifrost/projector/<id>/set`, `/key`, `/app/set` | `ON` / `OFF`, an Android key (`HOME`, `DPAD_UP`…), an app package or `home` (the HOME key) | the hub drives the projector over adb |
-| `bifrost/projector/<id>/state`, `/app` | `ON` / `OFF`, the app in front (`home` for the launcher, `screensaver`), retained | from the hub's look at the projector every 5 s |
+| `bifrost/projector/<id>/state`, `/app` | `ON` / `OFF`, the app in front (`home` for the launcher, `screensaver`), retained | from the launcher's heartbeat, or the hub's look at the projector over adb |
 | `PUT :8582/api/outlets/<id>/schedule` | `[{"at": "08:30", "on": true, "days": [1, 2, 3, 4, 5]}, …]` | the outlet's schedule, from the dashboard: on or off at a time of day, on the days given (1 = Monday, all if omitted). Kept in `data/hub/schedules.json`; the rule in force applies at once |
 | `POST :8582/api/presences/<id>` | `{"idle": 12.5}` | how long the desk's keyboard and mouse have been idle, from `desk/desk.py` on the Mac: the hub turns the presence's outlet on and off |
 | `bifrost/cover/<id>/position`, `/target`, `/state` | `0`-`100`, `0`-`100`, `INCREASING` / `DECREASING` / `STOPPED`, retained | where the hub reckons the cover is, for HomeKit and the hub's next start |
@@ -210,6 +210,15 @@ projector turns on, whoever turned it on, its `cover` comes down; once it has be
 off for `close_after` (5 min), the cover goes up. Back on before that, the screen
 stays: a change of mind does not roll it up and down.
 
+The projector's launcher, [Pensieve](https://github.com/L0rdD/pensieve), tells the hub
+first: its accessibility service, alive in every app, posts a heartbeat to
+`POST /api/projectors/<id>/heartbeat` (`{"on": true, "app": "home"}`, the app in the words
+of the `/app` topic) every 10 s, and at once when the projector wakes, dreams, falls asleep
+or another app comes in front. While the beats are fresh (30 s) the hub needs no adb to
+know, and the screen follows within a second instead of at the next look; silent, as the
+projector is once asleep, the hub looks over adb as before. The dashboard's status shows
+the seconds since the last beat.
+
 1. On the projector: Settings > System > About, press Build seven times; then
    Developer options > USB debugging (network adb, port 5555).
 2. Add a `[[projector]]` to `outlets.toml` (address, `cover`, the `apps` that become
@@ -229,7 +238,9 @@ projector's Cast id (`ssdp_udn`, from `:8008/setup/eureka_info`, which answers w
 in `data/hub/projectors.json`. Out of reach, at most every 5 min, it asks its old address
 then every address of the /24 which one is the projector: by this id, or before it is
 known by its Cast name (`cast`, the `name` if omitted). Found elsewhere, adb goes there and
-the file keeps the new address, over `outlets.toml`'s. The dashboard shows what the search
+the file keeps the new address, over `outlets.toml`'s. A heartbeat from another address
+moves adb the same way, once the Cast server at that address has said it is the projector
+(behind Docker, a beat may seem to come from the Pi itself). The dashboard shows what the search
 found: moved, nowhere (off at the plug, or asleep), or still there but its adb is silent
 (Developer options: network debugging off and on again).
 

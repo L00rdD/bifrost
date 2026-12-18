@@ -516,6 +516,7 @@ class ProjectorTest(unittest.TestCase):
         for t in hub.close_timers.values():
             t.cancel()
         hub.close_timers.clear()
+        hub.heartbeats.clear()
         self.sock = hub.conn = FakeSock()
         self.adb, self.real_adb, self.real_move = FakeAdb(), hub.adb, hub.move
         self.moves = []
@@ -554,6 +555,62 @@ class ProjectorTest(unittest.TestCase):
         self.adb.out = "error: device offline"
         with self.assertRaises(OSError):
             hub.probe({})
+
+    def test_a_heartbeat_tells_on_and_the_app_with_no_adb(self):
+        self.adb.fail = "no adb expected"
+        host = hub.PROJECTOR_BY_ID["projector"]["adb"].rsplit(":", 1)[0]
+        state, app = "bifrost/projector/projector/state", "bifrost/projector/projector/app"
+        hub.heartbeat("projector", False, "com.netflix.ninja", host)  # off: no app, whatever it says
+        self.assertEqual(self.sock.published, [(state, "OFF", True), (app, "", True)])
+        hub.heartbeat("projector", True, hub.HOME, host)
+        self.assertEqual(self.sock.published[2:], [(state, "ON", True), (app, "home", True)])
+        self.assertEqual(self.moves, [("screen", 100)])  # turned on: the screen comes down, as after a look
+        hub.heartbeat("projector", True, hub.HOME, host)  # nothing new, nothing published
+        self.assertEqual(len(self.sock.published), 4)
+        hub.heartbeat("projector", True, hub.SCREENSAVER, host)
+        self.assertEqual(self.sock.published[4:], [(state, "ON", True), (app, "screensaver", True)])
+        self.assertTrue(hub.beating("projector"))
+        with hub.lock:
+            hub.heartbeats["projector"] -= hub.HEARTBEAT_FOR
+        self.assertFalse(hub.beating("projector"))  # silent for long: the watch looks over adb again
+
+    def test_the_watch_leaves_adb_alone_while_the_beats_are_fresh(self):
+        host = hub.PROJECTOR_BY_ID["projector"]["adb"].rsplit(":", 1)[0]
+        real = hub.learn, hub.search
+        hub.learn, hub.search = lambda pid: None, lambda pid: "nowhere on the network"
+        try:
+            hub.heartbeat("projector", True, hub.HOME, host)
+            self.adb.fail = "no adb expected"
+            hub._watch_once("projector")
+            self.assertEqual(self.sock.published[-1], ("bifrost/projector/projector/app", "home", True))
+            with hub.lock:
+                hub.heartbeats["projector"] -= hub.HEARTBEAT_FOR  # silent: the watch looks over adb again
+            hub._watch_once("projector")
+            self.assertEqual(hub.state["projectors"]["projector"]["error"], "no adb expected (nowhere on the network)")
+            self.adb.fail = None
+            hub._watch_once("projector")
+            self.assertEqual(self.sock.published[-1], ("bifrost/projector/projector/app", "com.netflix.ninja", True))
+            with hub.lock:
+                hub.state["projectors"]["projector"]["restarting"] = True
+            self.adb.fail = "no adb expected"
+            hub._watch_once("projector")  # restarting: no look either
+            self.assertIsNone(hub.state["projectors"]["projector"]["error"])
+        finally:
+            hub.learn, hub.search = real
+            with hub.lock:
+                hub.state["projectors"]["projector"]["restarting"] = False
+
+    def test_a_heartbeat_during_a_restart_counts_but_changes_nothing(self):
+        host = hub.PROJECTOR_BY_ID["projector"]["adb"].rsplit(":", 1)[0]
+        with hub.lock:
+            hub.state["projectors"]["projector"]["restarting"] = True
+        try:
+            hub.heartbeat("projector", True, hub.HOME, host)
+            self.assertEqual(self.sock.published, [])
+            self.assertTrue(hub.beating("projector"))
+        finally:
+            with hub.lock:
+                hub.state["projectors"]["projector"]["restarting"] = False
 
     def test_state_is_published_retained_when_it_changes(self):
         self.look()
@@ -1309,6 +1366,26 @@ class WebTest(unittest.TestCase):
         self.assertEqual(self.sock.published, [])
         self.assertEqual(hub.schedules, {})
 
+    def test_post_heartbeat(self):
+        with hub.lock:
+            hub.state["projectors"]["projector"].update(on=None, known=None, app=None, error=None, restarting=False)
+            hub.heartbeats.clear()
+        self.assertEqual(self.post("/api/projectors/projector/heartbeat", '{"on": true, "app": "home"}'),
+                         (200, {"id": "projector", "on": True, "app": "home"}))
+        self.assertEqual(self.sock.published, [("bifrost/projector/projector/state", "ON", True),
+                                               ("bifrost/projector/projector/app", "home", True)])
+        with urllib.request.urlopen(self.url + "/api/status.json", timeout=5) as r:
+            projector = json.loads(r.read())["projectors"][0]
+        self.assertEqual((projector["on"], projector["app"], projector["heartbeat"]), (True, "home", 0))
+        expected = (400, {"error": hub.HEARTBEAT_EXPECTED})
+        for body in ('{"on": true}', '{"on": 1, "app": null}', '{"on": true, "app": "a b"}', '{"on": true, "app": "nope"}',
+                     '{"on": true, "app": "home", "x": 1}', '{"on": false, "app": ["home"]}', "[]", "not json"):
+            with self.subTest(body=body):
+                self.assertEqual(self.post("/api/projectors/projector/heartbeat", body), expected)
+        self.assertEqual(self.post("/api/projectors/nope/heartbeat", '{"on": true, "app": null}'), (404, {"error": "unknown projector"}))
+        self.assertEqual(self.post("/api/projectors/projector/heartbeat", '{"on": true, "app": null}', "text/plain")[0], 415)
+        self.assertEqual(len(self.sock.published), 2)
+
     def test_post_tells_the_presence(self):
         self.assertEqual(self.post("/api/presences/desk", '{"idle": 1.5}'), (200, {"id": "desk", "present": True}))
         self.assertEqual(self.sock.published, [("433/send", "3333", False)])
@@ -1821,6 +1898,7 @@ class WhereaboutsTest(unittest.TestCase):
             hub.whereabouts.clear()
             hub.searches.clear()
             hub.learned_at.clear()
+            hub.senders.clear()
         WHEREABOUTS.unlink(missing_ok=True)
 
     def tearDown(self):
@@ -1879,6 +1957,42 @@ class WhereaboutsTest(unittest.TestCase):
         hub.learn("projector")
         self.assertEqual(self.asked, ["10.0.0.9"])
         self.assertEqual(self.saved(), {"projector": {"adb": "10.0.0.9:5555"}})
+
+    def test_a_heartbeat_from_elsewhere_moves_adb_once_the_cast_server_there_says_it_is_it(self):
+        self.casts["10.0.0.42"] = {"name": "Projector", "ssdp_udn": self.UDN}
+        hub._came_from("projector", "10.0.0.42")
+        self.assertEqual(self.projector["adb"], "10.0.0.42:5555")
+        self.assertEqual(self.saved(), {"projector": {"adb": "10.0.0.42:5555"}})
+        self.assertEqual(self.reconnected, [self.projector])
+
+    def test_a_heartbeat_from_an_address_that_is_not_it_leaves_adb_and_asks_once(self):
+        hub._came_from("projector", "172.17.0.1")  # Docker's gateway: the beat seems to come from the host, no Cast server there
+        hub._came_from("projector", "172.17.0.1")
+        self.assertEqual(self.asked, ["172.17.0.1"])
+        self.assertEqual(self.projector["adb"], self.address)
+        self.assertFalse(WHEREABOUTS.exists())
+        self.casts["10.0.0.42"] = {"name": "Projector", "ssdp_udn": self.UDN}
+        hub._came_from("projector", "10.0.0.42")  # another address: asked at once
+        self.assertEqual(self.asked, ["172.17.0.1", "10.0.0.42"])
+        self.assertEqual(self.projector["adb"], "10.0.0.42:5555")
+
+    def test_a_heartbeat_asks_only_from_another_address_than_adb_s(self):
+        with hub.lock:
+            before = dict(hub.state["projectors"]["projector"])
+            hub.state["projectors"]["projector"].update(on=None, known=None, app=None, error=None, restarting=False)
+        try:
+            hub.heartbeat("projector", True, hub.HOME, self.address.rsplit(":", 1)[0])
+            self.assertEqual(self.asked, [])
+            self.casts["10.0.0.42"] = {"name": "Projector", "ssdp_udn": self.UDN}
+            hub.heartbeat("projector", True, hub.HOME, "10.0.0.42")
+            end = time.time() + 2
+            while time.time() < end and self.projector["adb"] != "10.0.0.42:5555":
+                time.sleep(0.02)
+            self.assertEqual(self.projector["adb"], "10.0.0.42:5555")
+        finally:
+            with hub.lock:
+                hub.state["projectors"]["projector"].update(before)
+                hub.heartbeats.clear()
 
     def test_the_file_gives_the_last_address_known_unknown_projectors_ignored(self):
         WHEREABOUTS.write_text(json.dumps({"projector": {"adb": "10.0.0.42:5555"}, "gone": {"adb": "x"}}))
