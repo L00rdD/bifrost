@@ -944,10 +944,16 @@ def checkup(pid: str, when: datetime) -> None:
 
 
 def _health(pid: str, cfg: dict, vital: str | None) -> tuple[int, int, str | None]:
-    """MB available, seconds up, and the vital process's pids (None when there is no vital process)."""
+    """MB available, seconds up, and the vital process's pids (None when there is no vital process).
+    Once more after a new connection when it fails: while the launcher beats, the watch leaves adb
+    alone, so nobody else mends a dead connection and the checkup would stay blind for days."""
+    cmd = "grep MemAvailable /proc/meminfo; cat /proc/uptime" + (f"; echo vital=$(pidof {vital})" if vital else "")
     with adb_locks[pid]:
-        out = adb(cfg, "shell", "grep MemAvailable /proc/meminfo; cat /proc/uptime"
-                                + (f"; echo vital=$(pidof {vital})" if vital else ""))
+        try:
+            out = adb(cfg, "shell", cmd)
+        except OSError:
+            reconnect(cfg)
+            out = adb(cfg, "shell", cmd)
     memory = re.search(r"MemAvailable:\s+(\d+)", out)
     uptime = re.search(r"^(\d+)", out, re.M)
     if not memory or not uptime:
