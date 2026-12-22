@@ -896,6 +896,27 @@ class HealthTest(unittest.TestCase):
         p = hub.snapshot()["projectors"][0]
         self.assertEqual((p["memory"], p["vital_deaths"], p["due"]), (800, 0, None))
 
+    def test_a_dead_connection_is_mended_once_and_the_checkup_goes_on(self):
+        reconnects, answer = [], self.adb.__call__
+
+        def dead_once(projector, *args):
+            if not reconnects:
+                raise OSError("adb: device '192.168.1.16:5555' not found")
+            return answer(projector, *args)
+        hub.adb, hub.reconnect = dead_once, reconnects.append
+        self.adb.memory = 150
+        self.check()
+        self.assertEqual(len(reconnects), 1)
+        self.assertEqual(hub.snapshot()["projectors"][0]["memory"], 150)
+        self.assertEqual(self.adb.actions(), ["shell am kill-all"])
+
+    def test_still_dead_after_a_new_connection_the_checkup_gives_up(self):
+        def dead(projector, *args):
+            raise OSError("adb: device '192.168.1.16:5555' not found")
+        hub.adb = dead
+        with self.assertRaises(OSError):
+            self.check()
+
     def test_short_of_memory_kills_the_background(self):
         self.adb.memory = 150
         self.check()
